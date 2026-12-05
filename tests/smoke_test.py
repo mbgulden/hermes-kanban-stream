@@ -23,14 +23,16 @@ STEER = os.path.join(ROOT, "bin", "steer.py")
 YAML = os.path.join(ROOT, "plugin.yaml")
 
 failures = []
+total_checks = 0
 
 
 def check(name, ok, detail=""):
+    global total_checks
+    total_checks += 1
     print("%s %s%s" % ("PASS" if ok else "FAIL", name,
                        (" — " + detail) if detail and not ok else ""))
     if not ok:
         failures.append(name)
-
 
 # 1. Both Python files compile.
 for path in (INIT, STEER):
@@ -85,6 +87,18 @@ check("_is_error_result: success dict mentioning errors is not an error",
       mod._is_error_result({"output": "0 errors found in log"}) is False)
 check("_is_error_result: None is not an error",
       mod._is_error_result(None) is False)
+check("_is_error_result: string result mentioning error is not an error",
+      mod._is_error_result("Error: no JavaScript errors found") is False)
+check("_is_error_result: traceback string is not an error",
+      mod._is_error_result("Traceback (most recent call last): boom") is False)
+check("_is_error_result: long log-tail string mentioning error is not an error",
+      mod._is_error_result("error " * 500) is False)
+check("_is_error_result: non-dict result (list) is not an error",
+      mod._is_error_result(["error", "failed"]) is False)
+check("_is_error_result: success=False dict is an error",
+      mod._is_error_result({"success": False, "error": None}) is True)
+check("_is_error_result: status 'failed' dict is an error",
+      mod._is_error_result({"status": "failed", "output": "x"}) is True)
 check("_arg_summary: command truncated to 80 chars",
       len(mod._arg_summary({"command": "x" * 200})) <= 91)
 stream = mod._TaskStream("t_smoketest")
@@ -108,6 +122,58 @@ tok_final = tok_stream._format(final=True, summary="done")
 check("_format: final frame carries the out-tok total",
       "9,412 out tok" in tok_final and "tok/s" not in tok_final)
 
+# D2: consecutive identical failure lines collapse to "<line> ×N".
+# Offline harness: neutralise the Telegram send/edit path.
+stream.schedule_edit = lambda force=False: None
+err = "❌ terminal failed"
+stream.push_error(err)
+check("push_error: single failure pushes exactly one line",
+      stream.tool_history == [err])
+stream.push_error(err)
+check("push_error: second identical failure collapses to ×2",
+      stream.tool_history == ["%s ×2" % err]
+      and stream.current_line == "%s ×2" % err)
+stream.push_error(err)
+check("push_error: 3 identical consecutive errors collapse to ×3",
+      stream.tool_history == ["%s ×3" % err]
+      and stream.current_line == "%s ×3" % err)
+stream.push_error("❌ read_file failed")
+check("push_error: a different failure line resets the run and appends",
+      stream.tool_history == ["%s ×3" % err, "❌ read_file failed"]
+      and stream.current_line == "❌ read_file failed")
+stream.push_tool("🔍 terminal command='x'")
+stream.push_error(err)
+check("push_error: interleaved tool line breaks the consecutive run",
+      stream.tool_history == ["%s ×3" % err, "❌ read_file failed",
+                              "🔍 terminal command='x'", err])
+
+# D3: a failed initial sendMessage must reset _send_in_flight —
+# the latch wedged permanently on the first wire failure (429,
+# timeout, reset), silencing the task's stream forever.
+tg_calls = []
+def _fake_tg_async(method, params, token, on_result=None):
+    tg_calls.append((method, params, on_result))
+mod._tg_async = _fake_tg_async
+s2 = mod._TaskStream("t_smoketest_latch")
+s2._token, s2._chat = "tok", "chat"
+s2._creds = lambda resolve=True: (s2._token, s2._chat)
+s2._do_send_initial()
+check("latch: initial send armed, in-flight flag set",
+      len(tg_calls) == 1 and s2._send_in_flight is True
+      and tg_calls[0][0] == "sendMessage")
+tg_calls[0][2](None)  # wire failure (telegram returned None)
+check("latch: failed send resets the in-flight flag",
+      s2._send_in_flight is False and s2.message_id is None)
+s2._do_send_initial()
+check("latch: retry is attempted after a failed send",
+      len(tg_calls) == 2 and s2._send_in_flight is True)
+tg_calls[1][2]({"ok": True, "result": {"message_id": 42}})
+check("latch: success records the message id and clears the flag",
+      s2.message_id == 42 and s2._send_in_flight is False)
+s2._do_send_initial()
+check("latch: no duplicate send once a message id exists",
+      len(tg_calls) == 2)
+
 # 7. steer.py --check exits 1 (not a crash) with no env configured.
 env = {k: v for k, v in os.environ.items()
        if not k.startswith("KANBAN_STREAM_")}
@@ -117,6 +183,7 @@ check("steer.py --check fails clean without env",
       proc.returncode == 1 and "SELF-CHECK: FAILED" in proc.stdout,
       "rc=%s out=%s" % (proc.returncode, proc.stdout[-200:]))
 
-print("\n%s (%d failure(s))" % ("SMOKE OK" if not failures else "SMOKE FAILED",
-                                len(failures)))
+print("\n%s (%d failure(s), %d/%d checks pass)" % (
+    "SMOKE OK" if not failures else "SMOKE FAILED",
+    len(failures), total_checks - len(failures), total_checks) if not failures else "SMOKE FAILED (%d failure(s))" % len(failures))
 sys.exit(1 if failures else 0)

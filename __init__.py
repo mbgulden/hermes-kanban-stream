@@ -200,15 +200,16 @@ def _tg_async(method: str, params: Dict[str, Any], token: str,
     thread does not carry the profile's secret scope.
     """
     def _worker():
+        result = None
         try:
             result = _tg_request(method, params, token)
-            if on_result and result:
-                try:
-                    on_result(result)
-                except Exception:
-                    pass
         except Exception:
-            pass  # fail open, never disrupt agent loop
+            result = None
+        if on_result:
+            try:
+                on_result(result)
+            except Exception:
+                pass  # fail open, never disrupt agent loop
 
     t = threading.Thread(target=_worker, daemon=True)
     t.start()
@@ -233,6 +234,7 @@ class _TaskStream:
         self.last_edit = 0.0
         self.last_think = 0.0
         self.current_line = "💭 Thinking…"
+        self._error_repeat = 0
         self.done = False
         self.edit_count = 0
         self.completion_tokens = 0
@@ -321,15 +323,16 @@ class _TaskStream:
             self._send_in_flight = True
         text = self._format(final=final, blocked=blocked, summary=summary)
         def _on_result(result):
-            try:
-                mid = result.get("result", {}).get("message_id")
-                with self._lock:
-                    self._send_in_flight = False
-                    if mid:
-                        self.message_id = mid
-            except Exception:
-                with self._lock:
-                    self._send_in_flight = False
+            mid = None
+            if isinstance(result, dict):
+                try:
+                    mid = result.get("result", {}).get("message_id")
+                except Exception:
+                    mid = None
+            with self._lock:
+                self._send_in_flight = False
+                if mid:
+                    self.message_id = mid
         _tg_async("sendMessage", {"chat_id": chat, "text": text}, token,
                   on_result=_on_result)
 
@@ -424,8 +427,15 @@ class _TaskStream:
 
     def push_error(self, line: str):
         with self._lock:
-            self.tool_history.append(line)
-            self.current_line = line
+            last = self.tool_history[-1] if self.tool_history else ""
+            if last == line or (self._error_repeat > 1
+                                and last == "%s \u00d7%d" % (line, self._error_repeat)):
+                self._error_repeat += 1
+                self.tool_history[-1] = "%s \u00d7%d" % (line, self._error_repeat)
+            else:
+                self._error_repeat = 1
+                self.tool_history.append(line)
+            self.current_line = self.tool_history[-1]
         self.schedule_edit()
 
     def finish(self, blocked: bool = False, summary: str = ""):
@@ -483,19 +493,13 @@ def _arg_summary(args: Optional[Dict[str, Any]]) -> str:
 
 
 def _is_error_result(result: Any) -> bool:
-    if result is None:
+    if not isinstance(result, dict):
         return False
     try:
-        if isinstance(result, dict):
-            # Key-based signals only: a substring scan over a dict result
-            # false-positives on tool output that merely mentions errors
-            # (a file read, a log tail, a search hit).
-            if result.get("error") or result.get("success") is False:
-                return True
-            status = str(result.get("status", "")).lower()
-            return status in ("error", "failed", "failure")
-        s = str(result).lower()
-        return ("error" in s or "failed" in s or "traceback" in s) and len(s) < 500
+        if result.get("error") or result.get("success") is False:
+            return True
+        status = str(result.get("status", "")).lower()
+        return status in ("error", "failed", "failure")
     except Exception:
         return False
 
